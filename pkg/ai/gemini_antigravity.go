@@ -41,7 +41,13 @@ type (
 	}
 
 	antigravityLogToolCall struct {
+		Name string                     `json:"name"`
 		Args map[string]json.RawMessage `json:"args"`
+	}
+
+	antigravityEditPair struct {
+		Target      string `json:"Target"`
+		Replacement string `json:"Replacement"`
 	}
 
 	antigravityHistoryLine struct {
@@ -376,6 +382,8 @@ func (g Gemini) parseAntigravityTranscript(
 		if h := g.antigravityFileHeartbeat(timestamp, transcript, line); h != nil {
 			heartbeats = append(heartbeats, *h)
 		}
+
+		heartbeats = append(heartbeats, g.antigravityToolCallHeartbeats(timestamp, transcript, line)...)
 	}
 
 	return heartbeats, nil
@@ -385,25 +393,22 @@ func antigravityTranscriptProjectPath(lines []antigravityLogLine) string {
 	for _, key := range []string{"Cwd", "DirectoryPath"} {
 		for _, line := range lines {
 			for _, toolCall := range line.ToolCalls {
-				raw, found := toolCall.Args[key]
-				if !found {
-					continue
-				}
-
-				var value string
-				if json.Unmarshal(raw, &value) != nil {
-					continue
-				}
-
-				var decoded string
-				if json.Unmarshal([]byte(value), &decoded) == nil {
-					value = decoded
-				}
-
-				value = antigravityFilePath(strings.Trim(value, `"`))
+				value := antigravityFilePath(strings.Trim(antigravityToolCallStringArg(toolCall.Args, key), `"`))
 				if value != "" {
 					return value
 				}
+			}
+		}
+	}
+
+	for _, line := range lines {
+		for _, toolCall := range line.ToolCalls {
+			value := antigravityFilePath(strings.Trim(
+				antigravityToolCallStringArg(toolCall.Args, "Path", "TargetFile", "AbsolutePath", "file_path"),
+				`"`,
+			))
+			if value != "" {
+				return filepath.Dir(value)
 			}
 		}
 	}
@@ -517,6 +522,161 @@ func (g Gemini) antigravityFileHeartbeat(
 	)
 
 	return &h
+}
+
+func (g Gemini) antigravityToolCallHeartbeats(
+	timestamp time.Time,
+	transcript antigravityTranscript,
+	line antigravityLogLine,
+) Heartbeats {
+	if line.Source != "MODEL" || len(line.ToolCalls) == 0 {
+		return nil
+	}
+
+	var heartbeats Heartbeats
+
+	for _, toolCall := range line.ToolCalls {
+		toolName := strings.ToLower(strings.TrimSpace(toolCall.Name))
+
+		var (
+			filePath    string
+			isWrite     bool
+			lineChanges *int
+		)
+
+		switch toolName {
+		case "write_file", "write_to_file":
+			filePath = antigravityFilePath(antigravityToolCallStringArg(
+				toolCall.Args, "Path", "TargetFile", "file_path",
+			))
+			isWrite = true
+
+			if content, ok := antigravityToolCallStringArgOK(toolCall.Args, "Content", "CodeContent"); ok {
+				count := antigravityLineCount(content)
+				lineChanges = &count
+			}
+		case "edit_file", "replace_file_content", "multi_replace_file_content":
+			filePath = antigravityFilePath(antigravityToolCallStringArg(
+				toolCall.Args, "Path", "TargetFile", "file_path",
+			))
+			isWrite = true
+
+			if delta, ok := antigravityToolCallEditLineChanges(toolCall.Args); ok {
+				lineChanges = &delta
+			}
+		case "read_file", "view_file":
+			filePath = antigravityFilePath(antigravityToolCallStringArg(
+				toolCall.Args, "Path", "AbsolutePath", "file_path",
+			))
+		default:
+			continue
+		}
+
+		if filePath == "" {
+			continue
+		}
+
+		h := heartbeat.NewWithAITokens(
+			lineChanges,
+			transcript.sessionID,
+			heartbeat.AITokens{},
+			"",
+			heartbeat.AICodingCategory.String(),
+			nil,
+			filePath,
+			heartbeat.FileType,
+			nil,
+			false,
+			heartbeat.PointerTo(isWrite),
+			nil,
+			"",
+			nil,
+			nil,
+			"",
+			"",
+			false,
+			"",
+			"",
+			heartbeatTimestamp(timestamp),
+			aiUserAgentWithModelAndEditor(
+				filePath,
+				g.UserAgents,
+				g.FallbackUserAgent,
+				line.Model,
+				"",
+				transcript.userAgentProduct,
+			),
+		)
+
+		heartbeats = append(heartbeats, h)
+	}
+
+	return heartbeats
+}
+
+func antigravityToolCallStringArg(args map[string]json.RawMessage, keys ...string) string {
+	value, _ := antigravityToolCallStringArgOK(args, keys...)
+	return value
+}
+
+func antigravityToolCallStringArgOK(args map[string]json.RawMessage, keys ...string) (string, bool) {
+	for _, key := range keys {
+		raw, found := args[key]
+		if !found {
+			continue
+		}
+
+		var value string
+		if json.Unmarshal(raw, &value) != nil {
+			continue
+		}
+
+		var decoded string
+		if json.Unmarshal([]byte(value), &decoded) == nil {
+			value = decoded
+		}
+
+		return value, true
+	}
+
+	return "", false
+}
+
+func antigravityToolCallEditLineChanges(args map[string]json.RawMessage) (int, bool) {
+	if rawEdits, found := args["Edits"]; found {
+		var edits []antigravityEditPair
+		if json.Unmarshal(rawEdits, &edits) != nil {
+			var encoded string
+			if json.Unmarshal(rawEdits, &encoded) == nil {
+				_ = json.Unmarshal([]byte(encoded), &edits)
+			}
+		}
+
+		if len(edits) > 0 {
+			delta := 0
+			for _, edit := range edits {
+				delta += antigravityLineCount(edit.Replacement) - antigravityLineCount(edit.Target)
+			}
+
+			return delta, true
+		}
+	}
+
+	target, hasTarget := antigravityToolCallStringArgOK(args, "Target", "TargetContent")
+	replacement, hasReplacement := antigravityToolCallStringArgOK(args, "Replacement", "ReplacementContent")
+	if !hasTarget && !hasReplacement {
+		return 0, false
+	}
+
+	return antigravityLineCount(replacement) - antigravityLineCount(target), true
+}
+
+func antigravityLineCount(content string) int {
+	if content == "" {
+		return 0
+	}
+
+	return countStringLines(content)
 }
 
 func antigravityUserRequest(content string) string {

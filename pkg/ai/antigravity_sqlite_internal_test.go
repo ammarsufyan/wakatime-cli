@@ -249,3 +249,83 @@ func antigravityTestStep(file string) []byte {
 
 	return updateProtoBytes(4, tool)
 }
+
+func TestAntigravitySQLiteModernFileTools(t *testing.T) {
+	home := updateTestHome(t)
+	dir := filepath.Join(home, ".gemini", "antigravity", "conversations")
+	dbPath := filepath.Join(dir, "modern.db")
+
+	db := updateDB(t, dbPath)
+	updateSQL(t, db, `CREATE TABLE gen_metadata(idx INTEGER, data BLOB);
+CREATE TABLE steps(idx INTEGER, metadata BLOB);`)
+
+	root := antigravityTestRoot("response-modern", 120, 30, "2026-12-07T10:00:00Z", 1, 2, 3, 4)
+	stepRead := updateProtoBytes(4, append(
+		updateProtoBytes(2, []byte("read_file")),
+		updateProtoBytes(3, []byte(`{"Path":"/project/src/config.ts"}`))...,
+	))
+	stepWrite := updateProtoBytes(4, append(
+		updateProtoBytes(2, []byte("write_file")),
+		updateProtoBytes(3, []byte(`{"Path":"/project/src/index.astro","Content":"a\nb\nc"}`))...,
+	))
+	stepEdit := updateProtoBytes(4, append(
+		updateProtoBytes(2, []byte("edit_file")),
+		updateProtoBytes(3, []byte(`{"Path":"/project/src/nav.astro","Target":"a","Replacement":"x\ny"}`))...,
+	))
+	stepMultiEdit := updateProtoBytes(4, append(
+		updateProtoBytes(2, []byte("edit_file")),
+		updateProtoBytes(3, []byte(`{"Path":"/project/src/footer.astro","Edits":[{"Target":"a\nb","Replacement":"c"}]}`))...,
+	))
+
+	_, err := db.ExecContext(t.Context(), `INSERT INTO gen_metadata VALUES (1, ?)`, root)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(
+		t.Context(),
+		`INSERT INTO steps VALUES (1, ?), (2, ?), (3, ?), (4, ?)`,
+		stepRead, stepWrite, stepEdit, stepMultiEdit,
+	)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	hh, err := (Gemini{}).antigravitySQLite(t.Context(), home)
+	require.NoError(t, err)
+
+	var (
+		appCount int
+		files    []heartbeat.Heartbeat
+	)
+
+	for _, h := range hh {
+		if h.EntityType == heartbeat.AppType {
+			appCount++
+		} else if h.EntityType == heartbeat.FileType {
+			files = append(files, h)
+		}
+	}
+
+	assert.Equal(t, 1, appCount)
+	require.Len(t, files, 4)
+
+	assert.Equal(t, "/project/src/config.ts", files[0].Entity)
+	require.NotNil(t, files[0].IsWrite)
+	assert.False(t, *files[0].IsWrite)
+
+	assert.Equal(t, "/project/src/index.astro", files[1].Entity)
+	require.NotNil(t, files[1].IsWrite)
+	assert.True(t, *files[1].IsWrite)
+	require.NotNil(t, files[1].AILineChanges)
+	assert.Equal(t, 3, *files[1].AILineChanges)
+
+	assert.Equal(t, "/project/src/nav.astro", files[2].Entity)
+	require.NotNil(t, files[2].IsWrite)
+	assert.True(t, *files[2].IsWrite)
+	require.NotNil(t, files[2].AILineChanges)
+	assert.Equal(t, 1, *files[2].AILineChanges)
+
+	assert.Equal(t, "/project/src/footer.astro", files[3].Entity)
+	require.NotNil(t, files[3].IsWrite)
+	assert.True(t, *files[3].IsWrite)
+	require.NotNil(t, files[3].AILineChanges)
+	assert.Equal(t, -1, *files[3].AILineChanges)
+}

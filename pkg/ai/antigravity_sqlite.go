@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/wakatime/wakatime-cli/pkg/heartbeat"
 )
 
 type antigravityProtoField struct {
@@ -373,32 +375,84 @@ func (g Gemini) antigravityTools(transcript antigravityTranscript, root []antigr
 				continue
 			}
 			// A reference from committed generation metadata establishes completion.
-			file := firstNonEmptyString(genericAIString(args["TargetFile"]), genericAIString(args["AbsolutePath"]),
-				genericAIString(args["file_path"]))
+			file := firstNonEmptyString(
+				genericAIString(args["TargetFile"]),
+				genericAIString(args["AbsolutePath"]),
+				genericAIString(args["file_path"]),
+				genericAIString(args["Path"]),
+			)
 			if file == "" {
 				continue
 			}
 
-			write := name == "write_to_file" || name == "replace_file_content" || name == "multi_replace_file_content"
+			write := name == "write_to_file" ||
+				name == "replace_file_content" ||
+				name == "multi_replace_file_content" ||
+				name == "write_file" ||
+				name == "edit_file"
 
 			activity := genericAIEvent{sessionID: transcript.sessionID, model: model, timestamp: stamp, filePath: file,
 				toolName: name, isWrite: write}
-			if name == "write_to_file" {
+			switch name {
+			case "write_to_file":
 				if content, ok := args["CodeContent"].(string); ok {
 					count := countStringLines(content)
 					activity.lineChanges = &count
+				}
+			case "write_file":
+				if content, ok := args["Content"].(string); ok {
+					count := antigravityLineCount(content)
+					activity.lineChanges = &count
+				}
+			case "edit_file":
+				if delta, ok := antigravitySQLiteEditLineChanges(args); ok {
+					activity.lineChanges = &delta
 				}
 			}
 
 			emitted := genericAIEventHeartbeats(g, ParserConfig(g), activity)
 			for i := range emitted {
+				if emitted[i].EntityType != heartbeat.FileType {
+					continue
+				}
+
 				emitted[i].UserAgent = aiUserAgentWithModelAndEditor(emitted[i].Entity, g.UserAgents,
 					g.FallbackUserAgent, model, "", transcript.userAgentProduct)
+				result = append(result, emitted[i])
 			}
-
-			result = append(result, emitted...)
 		}
 	}
 
 	return result
+}
+
+func antigravitySQLiteEditLineChanges(args map[string]any) (int, bool) {
+	if rawEdits, ok := args["Edits"].([]any); ok && len(rawEdits) > 0 {
+		delta := 0
+		found := false
+
+		for _, item := range rawEdits {
+			pair, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+
+			target, _ := pair["Target"].(string)
+			replacement, _ := pair["Replacement"].(string)
+			delta += antigravityLineCount(replacement) - antigravityLineCount(target)
+			found = true
+		}
+
+		if found {
+			return delta, true
+		}
+	}
+
+	target, hasTarget := args["Target"].(string)
+	replacement, hasReplacement := args["Replacement"].(string)
+	if !hasTarget && !hasReplacement {
+		return 0, false
+	}
+
+	return antigravityLineCount(replacement) - antigravityLineCount(target), true
 }

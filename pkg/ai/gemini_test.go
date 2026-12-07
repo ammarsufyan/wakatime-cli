@@ -686,3 +686,115 @@ func TestGeminiParse_AntigravityProducts(t *testing.T) {
 		})
 	}
 }
+
+func TestGeminiParse_AntigravityToolCalls(t *testing.T) {
+	ctx := context.Background()
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	sessionID := "5b2997d2-e187-4af0-ace3-4e58b309c404"
+	workspace := filepath.Join(home, "portfolio")
+	readPath := filepath.Join(workspace, "src", "config.ts")
+	writePath := filepath.Join(workspace, "src", "pages", "index.astro")
+	editPath := filepath.Join(workspace, "src", "components", "Navbar.astro")
+	editsPath := filepath.Join(workspace, "src", "components", "Footer.astro")
+
+	logsDir := filepath.Join(
+		home,
+		".gemini",
+		"antigravity",
+		"brain",
+		sessionID,
+		".system_generated",
+		"logs",
+	)
+	require.NoError(t, os.MkdirAll(logsDir, 0o755))
+
+	startTime := time.Date(2026, 12, 7, 10, 0, 0, 0, time.UTC)
+
+	encodeArg := func(v any) string {
+		b, err := json.Marshal(v)
+		require.NoError(t, err)
+		return string(b)
+	}
+
+	writeJSONL(t, filepath.Join(logsDir, "transcript.jsonl"), []map[string]any{
+		{
+			"step_index": 0,
+			"source":     "MODEL",
+			"type":       "PLANNER_RESPONSE",
+			"status":     "DONE",
+			"created_at": startTime.Format(time.RFC3339),
+			"model":      "gemini-4-neon-high",
+			"tool_calls": []map[string]any{
+				{
+					"name": "read_file",
+					"args": map[string]any{
+						"Path": encodeArg(readPath),
+					},
+				},
+				{
+					"name": "write_file",
+					"args": map[string]any{
+						"Path":    encodeArg(writePath),
+						"Content": encodeArg("line1\nline2\nline3"),
+					},
+				},
+				{
+					"name": "edit_file",
+					"args": map[string]any{
+						"Path":        encodeArg(editPath),
+						"Target":      encodeArg("old"),
+						"Replacement": encodeArg("new1\nnew2"),
+					},
+				},
+				{
+					"name": "edit_file",
+					"args": map[string]any{
+						"Path": encodeArg(editsPath),
+						"Edits": encodeArg([]map[string]string{
+							{"Target": "a\nb\nc", "Replacement": "x"},
+							{"Target": "d", "Replacement": "y\nz"},
+						}),
+					},
+				},
+			},
+		},
+	})
+
+	got, err := ai.Gemini{
+		After:             startTime.Add(-time.Minute),
+		FallbackUserAgent: "plugin/0.0.1",
+	}.Parse(ctx)
+	require.NoError(t, err)
+	require.Len(t, got, 4)
+
+	assert.Equal(t, readPath, got[0].Entity)
+	assert.Equal(t, heartbeat.FileType, got[0].EntityType)
+	require.NotNil(t, got[0].IsWrite)
+	assert.False(t, *got[0].IsWrite)
+	assert.Nil(t, got[0].AILineChanges)
+
+	assert.Equal(t, writePath, got[1].Entity)
+	assert.Equal(t, heartbeat.FileType, got[1].EntityType)
+	require.NotNil(t, got[1].IsWrite)
+	assert.True(t, *got[1].IsWrite)
+	require.NotNil(t, got[1].AILineChanges)
+	assert.Equal(t, 3, *got[1].AILineChanges)
+
+	assert.Equal(t, editPath, got[2].Entity)
+	assert.Equal(t, heartbeat.FileType, got[2].EntityType)
+	require.NotNil(t, got[2].IsWrite)
+	assert.True(t, *got[2].IsWrite)
+	require.NotNil(t, got[2].AILineChanges)
+	assert.Equal(t, 1, *got[2].AILineChanges)
+
+	assert.Equal(t, editsPath, got[3].Entity)
+	assert.Equal(t, heartbeat.FileType, got[3].EntityType)
+	require.NotNil(t, got[3].IsWrite)
+	assert.True(t, *got[3].IsWrite)
+	require.NotNil(t, got[3].AILineChanges)
+	assert.Equal(t, -1, *got[3].AILineChanges)
+}
